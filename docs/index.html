@@ -394,6 +394,46 @@
               <div class="video-wrap">
                 <video id="clip-player" controls preload="metadata" playsinline></video>
               </div>
+              <div class="source-audio-panel" id="source-audio-panel">
+                <div class="source-audio-main">
+                  <button class="source-audio-icon-button source-audio-play" id="source-audio-toggle" type="button" disabled aria-label="Play source audio" title="Play source audio">
+                    <svg class="source-audio-icon source-audio-icon-play" viewBox="0 0 24 24" aria-hidden="true">
+                      <path d="M8 5v14l11-7z"></path>
+                    </svg>
+                    <svg class="source-audio-icon source-audio-icon-pause" viewBox="0 0 24 24" aria-hidden="true">
+                      <path d="M7 5h4v14H7zM13 5h4v14h-4z"></path>
+                    </svg>
+                  </button>
+                  <div class="source-audio-copy">
+                    <div class="source-audio-row">
+                      <span class="source-audio-label">Source audio</span>
+                      <span class="source-audio-status" id="source-audio-status">Select a segment to sync the original YouTube source.</span>
+                    </div>
+                    <div class="source-audio-progress" id="source-audio-progress" role="progressbar" aria-label="Source audio progress" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0">
+                      <span class="source-audio-progress-fill" id="source-audio-progress-fill"></span>
+                    </div>
+                  </div>
+                  <div class="source-audio-actions">
+                    <button class="source-audio-icon-button" id="source-audio-sync" type="button" disabled aria-label="Sync source audio to clip time" title="Sync source audio to clip time">
+                      <svg class="source-audio-icon" viewBox="0 0 24 24" aria-hidden="true">
+                        <path d="M5 12a7 7 0 0 1 12-5l2 2"></path>
+                        <path d="M19 4v5h-5"></path>
+                        <path d="M19 12a7 7 0 0 1-12 5l-2-2"></path>
+                        <path d="M5 20v-5h5"></path>
+                      </svg>
+                    </button>
+                    <a class="source-audio-icon-button source-audio-link" id="source-youtube-link" href="#" target="_blank" rel="noreferrer" aria-label="Open source on YouTube" title="Open source on YouTube">
+                      <svg class="source-audio-icon" viewBox="0 0 24 24" aria-hidden="true">
+                        <path d="M8 7h9v9"></path>
+                        <path d="M17 7 7 17"></path>
+                      </svg>
+                    </a>
+                  </div>
+                </div>
+                <div class="source-audio-player" id="source-audio-player-shell" aria-label="YouTube source video player" aria-hidden="true">
+                  <div id="youtube-audio-player"></div>
+                </div>
+              </div>
               <div class="segment-list" id="segment-list"></div>
             </section>
 

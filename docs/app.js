@@ -2,6 +2,9 @@ const SITE_TITLE = "CASTER: A Multimodal Dataset and Benchmark for Observation-G
 const HF_DATASET_REPO = "kimd00/CASTER";
 const HF_DATASET_REVISION = "main";
 const HF_DATASET_BASE = `https://huggingface.co/datasets/${HF_DATASET_REPO}/resolve/${HF_DATASET_REVISION}`;
+const REPLAY_FPS = 23.81;
+const YOUTUBE_PLAYER_ELEMENT_ID = "youtube-audio-player";
+const SOURCE_TIMING_PATH = "./assets/youtube_source_offsets.json";
 const TOTAL_MATCHES = 239;
 const VALID_TABS = new Set(["overview", "dataset", "benchmark"]);
 const TAG_DISTRIBUTION = [
@@ -102,6 +105,19 @@ let chartRefreshTimeout = 0;
 let playerAliasMap = new Map();
 let activeMatchRequestId = 0;
 const matchDataCache = new Map();
+let sourceTimingPromise = null;
+const youtubeAudioState = {
+  apiPromise: null,
+  player: null,
+  playerReadyPromise: null,
+  playerReadyResolve: null,
+  videoId: null,
+  enabled: false,
+  lastSyncSeconds: 0,
+  stopTimer: null,
+  progressFrame: 0,
+  syncRequestId: 0,
+};
 
 const matchSelectorEl = document.getElementById("match-selector");
 const tagFilterEl = document.getElementById("tag-filter");
@@ -109,6 +125,14 @@ const segmentListEl = document.getElementById("segment-list");
 const clipTitleEl = document.getElementById("clip-title");
 const clipTagPillEl = document.getElementById("clip-tag-pill");
 const clipPlayerEl = document.getElementById("clip-player");
+const sourceAudioPanelEl = document.getElementById("source-audio-panel");
+const sourceAudioStatusEl = document.getElementById("source-audio-status");
+const sourceAudioToggleEl = document.getElementById("source-audio-toggle");
+const sourceAudioSyncEl = document.getElementById("source-audio-sync");
+const sourceYouTubeLinkEl = document.getElementById("source-youtube-link");
+const sourceAudioProgressEl = document.getElementById("source-audio-progress");
+const sourceAudioProgressFillEl = document.getElementById("source-audio-progress-fill");
+const sourceAudioPlayerShellEl = document.getElementById("source-audio-player-shell");
 const refinedCommentaryEl = document.getElementById("refined-commentary");
 const stateGridEl = document.getElementById("state-grid");
 const statePreviewEl = document.getElementById("state-preview");
@@ -135,6 +159,29 @@ async function fetchJson(url) {
     throw new Error(`Failed to load ${url}`);
   }
   return response.json();
+}
+
+async function loadSourceTiming() {
+  if (!sourceTimingPromise) {
+    sourceTimingPromise = fetchJson(SOURCE_TIMING_PATH).catch((error) => {
+      console.warn("Could not load YouTube source timing offsets.", error);
+      return { matches: {} };
+    });
+  }
+  return sourceTimingPromise;
+}
+
+function readSourceTimingForMatch(sourceTiming, matchId) {
+  const timing = sourceTiming?.matches?.[matchId] ?? null;
+  const hasOffset = Boolean(timing && Object.prototype.hasOwnProperty.call(timing, "youtube_start_sec"));
+  const startSeconds = Number(timing?.youtube_start_sec ?? 0);
+  const endSeconds = Number(timing?.youtube_end_sec);
+
+  return {
+    youtubeStartSeconds: Number.isFinite(startSeconds) ? startSeconds : 0,
+    youtubeEndSeconds: Number.isFinite(endSeconds) ? endSeconds : null,
+    hasTrim: Boolean(timing?.has_trim ?? hasOffset),
+  };
 }
 
 function formatBytes(bytes) {
@@ -289,6 +336,388 @@ function buildClipUrl(matchId, clipPath, segmentId) {
   return buildHfUrl(`${matchId}/clip/${matchId}_${String(segmentId).padStart(3, "0")}.mp4`);
 }
 
+function parseYouTubeVideoId(rawUrl) {
+  try {
+    const parsed = new URL(rawUrl);
+    const host = parsed.hostname.replace(/^www\./, "").toLowerCase();
+    const watchId = parsed.searchParams.get("v");
+    if (watchId) {
+      return watchId;
+    }
+    if (host === "youtu.be") {
+      return parsed.pathname.split("/").filter(Boolean)[0] ?? null;
+    }
+    if (host.endsWith("youtube.com")) {
+      const parts = parsed.pathname.split("/").filter(Boolean);
+      const videoIndex = parts.findIndex((part) => ["embed", "shorts", "live"].includes(part));
+      if (videoIndex >= 0 && parts[videoIndex + 1]) {
+        return parts[videoIndex + 1];
+      }
+    }
+  } catch {
+    return null;
+  }
+  return null;
+}
+
+function buildYouTubeTimestampUrl(rawUrl, seconds) {
+  try {
+    const parsed = new URL(rawUrl);
+    parsed.searchParams.set("t", `${Math.max(0, Math.floor(seconds))}s`);
+    return parsed.toString();
+  } catch {
+    return rawUrl || "#";
+  }
+}
+
+function formatClockTime(seconds) {
+  const totalSeconds = Math.max(0, Math.floor(Number(seconds) || 0));
+  const hours = Math.floor(totalSeconds / 3600);
+  const minutes = Math.floor((totalSeconds % 3600) / 60);
+  const remainder = totalSeconds % 60;
+  if (hours > 0) {
+    return `${hours}:${String(minutes).padStart(2, "0")}:${String(remainder).padStart(2, "0")}`;
+  }
+  return `${minutes}:${String(remainder).padStart(2, "0")}`;
+}
+
+function getSegmentYouTubeWindow(segment) {
+  const offsetFrames = Number(state.data?.match?.alignment?.finalOffsetFrames ?? 0);
+  const sourceStartSeconds = Number(state.data?.match?.sourceTiming?.youtubeStartSeconds ?? 0);
+  const startFrame = Number(segment?.frames?.start ?? 0);
+  const endFrame = Number(segment?.frames?.end ?? startFrame);
+  const gameplayStart = Math.max(0, (startFrame - offsetFrames) / REPLAY_FPS);
+  const gameplayEnd = Math.max(gameplayStart, (endFrame - offsetFrames) / REPLAY_FPS);
+  const sourceOffset = Number.isFinite(sourceStartSeconds) ? sourceStartSeconds : 0;
+  const start = Math.max(0, sourceOffset + gameplayStart);
+  const end = Math.max(start, sourceOffset + gameplayEnd);
+  return {
+    start,
+    end,
+    duration: Math.max(0, end - start),
+  };
+}
+
+function setSourceAudioProgress(ratio) {
+  const percent = Math.max(0, Math.min(100, Math.round((Number(ratio) || 0) * 100)));
+  if (sourceAudioProgressFillEl) {
+    sourceAudioProgressFillEl.style.width = `${percent}%`;
+  }
+  if (sourceAudioProgressEl) {
+    sourceAudioProgressEl.setAttribute("aria-valuenow", String(percent));
+  }
+}
+
+function setSourceAudioProgressFromTime(sourceWindow, currentSeconds) {
+  const duration = Number(sourceWindow?.duration ?? 0);
+  if (duration <= 0) {
+    setSourceAudioProgress(0);
+    return;
+  }
+  setSourceAudioProgress((Number(currentSeconds ?? 0) - Number(sourceWindow.start ?? 0)) / duration);
+}
+
+function clearSourceAudioProgressFrame() {
+  if (youtubeAudioState.progressFrame) {
+    window.cancelAnimationFrame(youtubeAudioState.progressFrame);
+    youtubeAudioState.progressFrame = 0;
+  }
+}
+
+function startSourceAudioProgressLoop(sourceWindow) {
+  clearSourceAudioProgressFrame();
+
+  const tick = () => {
+    if (!youtubeAudioState.enabled) {
+      youtubeAudioState.progressFrame = 0;
+      return;
+    }
+
+    let currentSeconds = youtubeAudioState.lastSyncSeconds;
+    try {
+      currentSeconds = Number(youtubeAudioState.player?.getCurrentTime?.() ?? currentSeconds);
+    } catch {
+      currentSeconds = youtubeAudioState.lastSyncSeconds;
+    }
+
+    setSourceAudioProgressFromTime(sourceWindow, currentSeconds);
+    youtubeAudioState.progressFrame = window.requestAnimationFrame(tick);
+  };
+
+  tick();
+}
+
+function setSourceAudioUnavailable(message) {
+  if (!sourceAudioPanelEl) {
+    return;
+  }
+  clearSourceAudioProgressFrame();
+  sourceAudioStatusEl.textContent = message;
+  sourceAudioStatusEl.removeAttribute("title");
+  setSourceAudioProgress(0);
+  sourceAudioToggleEl.disabled = true;
+  sourceAudioSyncEl.disabled = true;
+  sourceAudioToggleEl.classList.remove("is-playing");
+  sourceAudioToggleEl.setAttribute("aria-label", "Play source audio");
+  sourceAudioToggleEl.title = "Play source audio";
+  sourceYouTubeLinkEl.removeAttribute("href");
+  sourceYouTubeLinkEl.removeAttribute("title");
+  sourceYouTubeLinkEl.setAttribute("aria-disabled", "true");
+}
+
+function updateSourceAudioButtons() {
+  if (!sourceAudioToggleEl || !sourceAudioSyncEl) {
+    return;
+  }
+  const hasSource = Boolean(parseYouTubeVideoId(state.data?.match?.source?.youtube_url ?? ""));
+  sourceAudioToggleEl.disabled = !hasSource;
+  sourceAudioSyncEl.disabled = !hasSource;
+  sourceAudioToggleEl.classList.toggle("is-playing", youtubeAudioState.enabled);
+  const toggleLabel = youtubeAudioState.enabled ? "Pause source audio" : "Play source audio";
+  sourceAudioToggleEl.setAttribute("aria-label", toggleLabel);
+  sourceAudioToggleEl.title = toggleLabel;
+}
+
+function resetYouTubePlayerElement() {
+  if (!sourceAudioPlayerShellEl) {
+    return;
+  }
+  sourceAudioPlayerShellEl.innerHTML = `<div id="${YOUTUBE_PLAYER_ELEMENT_ID}"></div>`;
+}
+
+function clearSourceAudioStopTimer() {
+  if (youtubeAudioState.stopTimer) {
+    window.clearTimeout(youtubeAudioState.stopTimer);
+    youtubeAudioState.stopTimer = null;
+  }
+}
+
+function stopSourceAudioAtSegmentEnd(sourceWindow, seekSeconds, syncRequestId) {
+  clearSourceAudioStopTimer();
+
+  const remainingSeconds = Math.max(0, Number(sourceWindow?.end ?? 0) - Number(seekSeconds ?? 0));
+  youtubeAudioState.stopTimer = window.setTimeout(() => {
+    if (syncRequestId !== youtubeAudioState.syncRequestId) {
+      return;
+    }
+
+    youtubeAudioState.enabled = false;
+    clearSourceAudioProgressFrame();
+    setSourceAudioProgress(1);
+    if (youtubeAudioState.player && typeof youtubeAudioState.player.pauseVideo === "function") {
+      youtubeAudioState.player.pauseVideo();
+    }
+    sourceAudioStatusEl.textContent = `Source ${formatClockTime(sourceWindow.start)}-${formatClockTime(sourceWindow.end)} ended.`;
+    updateSourceAudioButtons();
+    youtubeAudioState.stopTimer = null;
+  }, Math.max(80, remainingSeconds * 1000));
+}
+
+function destroyYouTubePlayer({ invalidate = true } = {}) {
+  clearSourceAudioStopTimer();
+  clearSourceAudioProgressFrame();
+  if (invalidate) {
+    youtubeAudioState.syncRequestId += 1;
+  }
+  if (youtubeAudioState.player && typeof youtubeAudioState.player.destroy === "function") {
+    youtubeAudioState.player.destroy();
+  }
+  youtubeAudioState.player = null;
+  youtubeAudioState.playerReadyPromise = null;
+  youtubeAudioState.playerReadyResolve = null;
+  youtubeAudioState.videoId = null;
+  resetYouTubePlayerElement();
+}
+
+function loadYouTubeIframeApi() {
+  if (window.YT?.Player) {
+    return Promise.resolve(window.YT);
+  }
+  if (youtubeAudioState.apiPromise) {
+    return youtubeAudioState.apiPromise;
+  }
+
+  youtubeAudioState.apiPromise = new Promise((resolve, reject) => {
+    const previousReady = window.onYouTubeIframeAPIReady;
+    window.onYouTubeIframeAPIReady = () => {
+      if (typeof previousReady === "function") {
+        previousReady();
+      }
+      resolve(window.YT);
+    };
+
+    const existingScript = document.querySelector('script[src="https://www.youtube.com/iframe_api"]');
+    if (existingScript) {
+      existingScript.addEventListener("error", () => reject(new Error("YouTube iframe API failed to load.")), { once: true });
+      return;
+    }
+
+    const script = document.createElement("script");
+    script.src = "https://www.youtube.com/iframe_api";
+    script.async = true;
+    script.onerror = () => reject(new Error("YouTube iframe API failed to load."));
+    document.head.appendChild(script);
+  });
+
+  return youtubeAudioState.apiPromise;
+}
+
+async function ensureYouTubePlayer(videoId) {
+  if (youtubeAudioState.player && youtubeAudioState.videoId === videoId) {
+    return youtubeAudioState.playerReadyPromise ?? Promise.resolve(youtubeAudioState.player);
+  }
+
+  destroyYouTubePlayer({ invalidate: false });
+  await loadYouTubeIframeApi();
+
+  youtubeAudioState.videoId = videoId;
+  youtubeAudioState.playerReadyPromise = new Promise((resolve) => {
+    youtubeAudioState.playerReadyResolve = resolve;
+  });
+
+  const playerVars = {
+    playsinline: 1,
+    controls: 1,
+    modestbranding: 1,
+    rel: 0,
+  };
+  if (window.location.origin && window.location.origin !== "null") {
+    playerVars.origin = window.location.origin;
+  }
+
+  youtubeAudioState.player = new window.YT.Player(YOUTUBE_PLAYER_ELEMENT_ID, {
+    videoId,
+    width: "220",
+    height: "124",
+    playerVars,
+    events: {
+      onReady: () => {
+        youtubeAudioState.playerReadyResolve?.(youtubeAudioState.player);
+      },
+      onError: () => {
+        sourceAudioStatusEl.textContent = "YouTube source is unavailable. Use the timestamped link instead.";
+        youtubeAudioState.enabled = false;
+        updateSourceAudioButtons();
+      },
+    },
+  });
+
+  return youtubeAudioState.playerReadyPromise;
+}
+
+async function syncSourceAudioToSegment({ play = false, includeClipOffset = true } = {}) {
+  const segment = getActiveSegment();
+  const sourceUrl = state.data?.match?.source?.youtube_url ?? "";
+  const videoId = parseYouTubeVideoId(sourceUrl);
+  if (!segment || !videoId) {
+    return;
+  }
+
+  const syncRequestId = youtubeAudioState.syncRequestId + 1;
+  youtubeAudioState.syncRequestId = syncRequestId;
+  clearSourceAudioStopTimer();
+
+  const sourceWindow = getSegmentYouTubeWindow(segment);
+  const clipOffset = includeClipOffset ? Number(clipPlayerEl.currentTime || 0) : 0;
+  const seekSeconds = Math.max(0, sourceWindow.start + clipOffset);
+  youtubeAudioState.lastSyncSeconds = seekSeconds;
+  sourceAudioStatusEl.textContent = `Syncing source at ${formatClockTime(seekSeconds)}.`;
+
+  try {
+    const player = await ensureYouTubePlayer(videoId);
+    if (syncRequestId !== youtubeAudioState.syncRequestId) {
+      return;
+    }
+
+    const currentVideoId = player.getVideoData?.().video_id;
+    if (currentVideoId && currentVideoId !== videoId && typeof player.cueVideoById === "function") {
+      player.cueVideoById({ videoId, startSeconds: seekSeconds });
+    } else if (typeof player.seekTo === "function") {
+      player.seekTo(seekSeconds, true);
+    }
+
+    setSourceAudioProgressFromTime(sourceWindow, seekSeconds);
+
+    if (play && typeof player.playVideo === "function") {
+      player.playVideo();
+      youtubeAudioState.enabled = true;
+      startSourceAudioProgressLoop(sourceWindow);
+      stopSourceAudioAtSegmentEnd(sourceWindow, seekSeconds, syncRequestId);
+    }
+
+    updateSourceAudioButtons();
+    sourceAudioStatusEl.textContent = `Source ${formatClockTime(sourceWindow.start)}-${formatClockTime(sourceWindow.end)} synced.`;
+  } catch (error) {
+    console.error(error);
+    clearSourceAudioStopTimer();
+    clearSourceAudioProgressFrame();
+    youtubeAudioState.enabled = false;
+    sourceAudioStatusEl.textContent = "Could not load the YouTube source player.";
+    updateSourceAudioButtons();
+  }
+}
+
+function pauseSourceAudio({ disable = true } = {}) {
+  youtubeAudioState.syncRequestId += 1;
+  clearSourceAudioStopTimer();
+  clearSourceAudioProgressFrame();
+  if (disable) {
+    youtubeAudioState.enabled = false;
+  }
+  if (youtubeAudioState.player && typeof youtubeAudioState.player.pauseVideo === "function") {
+    youtubeAudioState.player.pauseVideo();
+  }
+  updateSourceAudioButtons();
+}
+
+async function playSourceAudioFromCurrentSegment() {
+  if (clipPlayerEl.ended) {
+    clipPlayerEl.currentTime = 0;
+  }
+  youtubeAudioState.enabled = true;
+  updateSourceAudioButtons();
+  const clipPlayPromise = clipPlayerEl.play();
+  if (typeof clipPlayPromise?.catch === "function") {
+    clipPlayPromise.catch(() => {});
+  }
+  await syncSourceAudioToSegment({ play: true, includeClipOffset: true });
+}
+
+function renderSourceAudio(segment) {
+  if (!sourceAudioPanelEl) {
+    return;
+  }
+
+  const sourceUrl = state.data?.match?.source?.youtube_url ?? "";
+  const videoId = parseYouTubeVideoId(sourceUrl);
+  if (!segment || !videoId) {
+    setSourceAudioUnavailable("No YouTube source is available for this match.");
+    return;
+  }
+
+  if (youtubeAudioState.videoId && youtubeAudioState.videoId !== videoId) {
+    youtubeAudioState.enabled = false;
+    destroyYouTubePlayer();
+  }
+
+  const sourceWindow = getSegmentYouTubeWindow(segment);
+  const timing = state.data?.match?.sourceTiming ?? {};
+  const timingHint = timing.hasTrim
+    ? "Timestamp includes raw trim offset."
+    : "No raw trim offset was available for this match; timestamp uses the released gameplay timeline.";
+  sourceYouTubeLinkEl.href = buildYouTubeTimestampUrl(sourceUrl, sourceWindow.start);
+  sourceYouTubeLinkEl.title = timingHint;
+  sourceYouTubeLinkEl.removeAttribute("aria-disabled");
+  sourceAudioStatusEl.textContent = `Source ${formatClockTime(sourceWindow.start)}-${formatClockTime(sourceWindow.end)} (${formatClockTime(sourceWindow.duration)})`;
+  sourceAudioStatusEl.title = timingHint;
+  setSourceAudioProgress(0);
+  updateSourceAudioButtons();
+
+  if (youtubeAudioState.enabled) {
+    syncSourceAudioToSegment({ play: true, includeClipOffset: false });
+  }
+}
+
 function simplifyUnitName(unitName) {
   return String(unitName ?? "Unknown").replace(/^[A-Za-z]+_/, "");
 }
@@ -384,11 +813,12 @@ function buildSegmentFromContextRecord(record, metadata, matchId) {
   };
 }
 
-function buildMatchData(matchIndex, metadata, contextRecords) {
+function buildMatchData(matchIndex, metadata, contextRecords, sourceTiming = null) {
   const matchId = formatMatchId(matchIndex);
   const segments = contextRecords
     .map((record) => buildSegmentFromContextRecord(record, metadata, matchId))
     .sort((left, right) => left.id - right.id);
+  const sourceTimingForMatch = readSourceTimingForMatch(sourceTiming, matchId);
 
   return {
     match: {
@@ -396,6 +826,10 @@ function buildMatchData(matchIndex, metadata, contextRecords) {
       title: SITE_TITLE,
       gameInfo: metadata?.game_info ?? {},
       source: metadata?.source ?? {},
+      alignment: {
+        finalOffsetFrames: Number(metadata?.alignment?.final_offset_frames ?? 0),
+      },
+      sourceTiming: sourceTimingForMatch,
       sampleStats: {
         clipCount: segments.filter((segment) => Boolean(segment.clip.path)).length,
         tagCounts: buildTagCounts(contextRecords),
@@ -411,12 +845,13 @@ async function loadMatchData(matchIndex) {
   }
 
   const matchId = formatMatchId(matchIndex);
-  const [metadata, contextRecords] = await Promise.all([
+  const [metadata, contextRecords, sourceTiming] = await Promise.all([
     fetchJson(buildHfUrl(`${matchId}/metadata.json`)),
     fetchJson(buildHfUrl(`${matchId}/context.json`)),
+    loadSourceTiming(),
   ]);
 
-  const data = buildMatchData(matchIndex, metadata, contextRecords);
+  const data = buildMatchData(matchIndex, metadata, contextRecords, sourceTiming);
   matchDataCache.set(matchIndex, data);
   return data;
 }
@@ -1201,6 +1636,9 @@ function setDatasetLoading(message) {
   clipTitleEl.textContent = "Loading match";
   clipTagPillEl.textContent = "REMOTE";
   resetClipPlayer();
+  youtubeAudioState.enabled = false;
+  destroyYouTubePlayer();
+  setSourceAudioUnavailable("Loading YouTube source metadata.");
   tagFilterEl.disabled = true;
   tagFilterEl.innerHTML = '<option value="ALL">Loading…</option>';
   segmentListEl.innerHTML = `<div class="empty-state">${message}</div>`;
@@ -1213,6 +1651,9 @@ function setDatasetError(message) {
   clipTitleEl.textContent = "Match unavailable";
   clipTagPillEl.textContent = "ERROR";
   resetClipPlayer();
+  youtubeAudioState.enabled = false;
+  destroyYouTubePlayer();
+  setSourceAudioUnavailable("YouTube source metadata is unavailable.");
   tagFilterEl.disabled = true;
   tagFilterEl.innerHTML = '<option value="ALL">Unavailable</option>';
   segmentListEl.innerHTML = `<div class="empty-state">${message}</div>`;
@@ -1356,6 +1797,7 @@ function renderSelectedSegment({ autoplayClip = false } = {}) {
 
   refinedCommentaryEl.textContent = segment.commentary.refined || "No commentary available.";
 
+  renderSourceAudio(segment);
   renderStateSummary(segment);
 }
 
@@ -1436,6 +1878,18 @@ segmentListEl.addEventListener("click", (event) => {
 
   state.activeSegmentId = Number(button.dataset.segmentId);
   render({ autoplayClip: true });
+});
+
+sourceAudioToggleEl?.addEventListener("click", async () => {
+  if (youtubeAudioState.enabled) {
+    pauseSourceAudio();
+    return;
+  }
+  await playSourceAudioFromCurrentSegment();
+});
+
+sourceAudioSyncEl?.addEventListener("click", async () => {
+  await syncSourceAudioToSegment({ play: youtubeAudioState.enabled, includeClipOffset: true });
 });
 
 tagFilterEl.addEventListener("change", (event) => {
