@@ -1,0 +1,29 @@
+{
+  "items": [
+    {
+      "id": "benchmark_prompt",
+      "title": "benchmark_prompt.md",
+      "path": "./artifacts/benchmark_prompt.md"
+    },
+    {
+      "id": "refinement_example",
+      "title": "refinement_example.md",
+      "path": "./artifacts/refinement_example.md"
+    },
+    {
+      "id": "refinement_prompt",
+      "title": "refinement_prompt.md",
+      "path": "./artifacts/refinement_prompt.md"
+    },
+    {
+      "id": "supplementary_results",
+      "title": "supplementary_results.md",
+      "path": "./artifacts/supplementary_results.md"
+    },
+    {
+      "id": "synchronization_audit",
+      "title": "synchronization_audit.md",
+      "path": "./artifacts/synchronization_audit.md"
+    }
+  ]
+}

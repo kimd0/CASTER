@@ -5,8 +5,9 @@ const HF_DATASET_BASE = `https://huggingface.co/datasets/${HF_DATASET_REPO}/reso
 const REPLAY_FPS = 23.81;
 const YOUTUBE_PLAYER_ELEMENT_ID = "youtube-audio-player";
 const SOURCE_TIMING_PATH = "./assets/youtube_source_offsets.json";
+const ARTIFACT_MANIFEST_PATH = "./artifacts/manifest.json";
 const TOTAL_MATCHES = 239;
-const VALID_TABS = new Set(["overview", "dataset", "benchmark"]);
+const VALID_TABS = new Set(["overview", "dataset", "benchmark", "artifacts"]);
 const TAG_DISTRIBUTION = [
   { tag: "EVALUATION", count: 6698 },
   { tag: "STATUS_REPORT", count: 5665 },
@@ -81,6 +82,8 @@ const state = {
   activeMatch: 1,
   filteredTag: "ALL",
   activeSegmentId: 0,
+  artifacts: [],
+  activeArtifactId: null,
 };
 const chartHandles = {
   overviewTag: null,
@@ -104,7 +107,11 @@ let chartRefreshFrame = 0;
 let chartRefreshTimeout = 0;
 let playerAliasMap = new Map();
 let activeMatchRequestId = 0;
+let activeArtifactRequestId = 0;
+let initialDatasetLoadPromise = null;
 const matchDataCache = new Map();
+const artifactMarkdownCache = new Map();
+let artifactManifestPromise = null;
 let sourceTimingPromise = null;
 const youtubeAudioState = {
   apiPromise: null,
@@ -137,6 +144,9 @@ const refinedCommentaryEl = document.getElementById("refined-commentary");
 const stateGridEl = document.getElementById("state-grid");
 const statePreviewEl = document.getElementById("state-preview");
 const task2ResultsBodyEl = document.getElementById("task2-results-body");
+const artifactCountEl = document.getElementById("artifact-count");
+const artifactListEl = document.getElementById("artifact-list");
+const artifactBodyEl = document.getElementById("artifact-body");
 const tabButtons = Array.from(document.querySelectorAll("[data-tab-trigger]"));
 const tabPanels = Array.from(document.querySelectorAll("[data-tab-panel]"));
 const chartFontFamily = getComputedStyle(document.documentElement).getPropertyValue("--ui-font").trim() || "sans-serif";
@@ -159,6 +169,14 @@ async function fetchJson(url) {
     throw new Error(`Failed to load ${url}`);
   }
   return response.json();
+}
+
+async function fetchText(url) {
+  const response = await fetch(url);
+  if (!response.ok) {
+    throw new Error(`Failed to load ${url}`);
+  }
+  return response.text();
 }
 
 async function loadSourceTiming() {
@@ -222,6 +240,22 @@ function truncateText(value, maxLength = 160) {
     return normalized;
   }
   return `${normalized.slice(0, Math.max(0, maxLength - 1)).trimEnd()}…`;
+}
+
+function renderMarkdown(markdown) {
+  if (!window.marked || !window.DOMPurify) {
+    return `<pre class="artifact-raw-markdown">${escapeHtml(markdown)}</pre>`;
+  }
+
+  const rawHtml = window.marked.parse(String(markdown ?? ""), {
+    async: false,
+    breaks: false,
+    gfm: true,
+  });
+
+  return window.DOMPurify.sanitize(rawHtml, {
+    ADD_ATTR: ["target", "rel"],
+  });
 }
 
 function normalizePresentationText(value) {
@@ -856,6 +890,163 @@ async function loadMatchData(matchIndex) {
   return data;
 }
 
+function normalizeArtifactItems(payload) {
+  const items = Array.isArray(payload?.items) ? payload.items : [];
+
+  return items
+    .map((item, index) => {
+      const path = String(item?.path ?? "").trim();
+      if (!path) {
+        return null;
+      }
+
+      return {
+        id: String(item?.id ?? `artifact-${index}`).trim() || `artifact-${index}`,
+        title: String(item?.title ?? path.split("/").pop() ?? "Untitled artifact").trim(),
+        path,
+      };
+    })
+    .filter(Boolean);
+}
+
+async function loadArtifactManifest() {
+  if (!artifactManifestPromise) {
+    artifactManifestPromise = fetchJson(ARTIFACT_MANIFEST_PATH).then((payload) => normalizeArtifactItems(payload));
+  }
+  return artifactManifestPromise;
+}
+
+function setArtifactsLoading() {
+  if (artifactCountEl) {
+    artifactCountEl.textContent = "0";
+  }
+  if (artifactListEl) {
+    artifactListEl.innerHTML = '<div class="empty-state">Loading artifacts.</div>';
+  }
+  if (artifactBodyEl) {
+    artifactBodyEl.innerHTML = '<div class="empty-state">Loading artifacts.</div>';
+  }
+}
+
+function setArtifactsError(message) {
+  if (artifactCountEl) {
+    artifactCountEl.textContent = "0";
+  }
+  if (artifactListEl) {
+    artifactListEl.innerHTML = `<div class="empty-state">${escapeHtml(message)}</div>`;
+  }
+  if (artifactBodyEl) {
+    artifactBodyEl.innerHTML = `<div class="empty-state">${escapeHtml(message)}</div>`;
+  }
+}
+
+function renderArtifactList() {
+  if (!artifactListEl) {
+    return;
+  }
+
+  if (artifactCountEl) {
+    artifactCountEl.textContent = formatNumber(state.artifacts.length);
+  }
+
+  if (!state.artifacts.length) {
+    artifactListEl.innerHTML = '<div class="empty-state">No published artifacts are available.</div>';
+    return;
+  }
+
+  artifactListEl.innerHTML = state.artifacts
+    .map((artifact) => {
+      const isActive = artifact.id === state.activeArtifactId;
+      return `
+        <button
+          class="artifact-file-button${isActive ? " is-active" : ""}"
+          type="button"
+          data-artifact-id="${escapeHtml(artifact.id)}"
+        >
+          <span class="artifact-file-icon" aria-hidden="true">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="square" stroke-linejoin="miter">
+              <path d="M7 3h7l4 4v14H7z"></path>
+              <path d="M14 3v5h5"></path>
+            </svg>
+          </span>
+          <span class="artifact-file-title">${escapeHtml(artifact.title)}</span>
+        </button>
+      `;
+    })
+    .join("");
+}
+
+async function selectArtifact(artifactId) {
+  const artifact = state.artifacts.find((item) => item.id === artifactId) ?? state.artifacts[0];
+  if (!artifact) {
+    setArtifactsError("No published artifacts are available.");
+    return;
+  }
+
+  const requestId = ++activeArtifactRequestId;
+  state.activeArtifactId = artifact.id;
+  renderArtifactList();
+
+  if (artifactBodyEl) {
+    artifactBodyEl.innerHTML = '<div class="empty-state">Loading Markdown.</div>';
+  }
+
+  try {
+    let markdown = artifactMarkdownCache.get(artifact.path);
+    if (!markdown) {
+      markdown = await fetchText(artifact.path);
+      artifactMarkdownCache.set(artifact.path, markdown);
+    }
+
+    if (requestId !== activeArtifactRequestId) {
+      return;
+    }
+
+    if (artifactBodyEl) {
+      const rendered = renderMarkdown(markdown);
+      artifactBodyEl.innerHTML = rendered || '<div class="empty-state">This artifact is empty.</div>';
+    }
+  } catch (error) {
+    if (requestId !== activeArtifactRequestId) {
+      return;
+    }
+
+    console.error(error);
+    if (artifactBodyEl) {
+      artifactBodyEl.innerHTML = '<div class="empty-state">Failed to load this Markdown artifact.</div>';
+    }
+  }
+}
+
+async function ensureArtifactsLoaded() {
+  if (!artifactListEl || !artifactBodyEl) {
+    return;
+  }
+
+  if (state.artifacts.length) {
+    renderArtifactList();
+    await selectArtifact(state.activeArtifactId);
+    return;
+  }
+
+  setArtifactsLoading();
+
+  try {
+    state.artifacts = await loadArtifactManifest();
+    state.activeArtifactId = state.activeArtifactId ?? state.artifacts[0]?.id ?? null;
+
+    if (!state.artifacts.length) {
+      setArtifactsError("No published artifacts are available.");
+      return;
+    }
+
+    await selectArtifact(state.activeArtifactId);
+  } catch (error) {
+    console.error(error);
+    setArtifactsError("Failed to load artifact manifest.");
+  }
+}
+
 function buildCompactPlayerSummaries(events) {
   const playerMap = new Map();
 
@@ -1118,6 +1309,14 @@ function setActiveTab(nextTab, updateHash = true) {
 
   if (updateHash) {
     history.replaceState(null, "", `#${nextTab}`);
+  }
+
+  if (nextTab === "artifacts") {
+    ensureArtifactsLoaded();
+  }
+
+  if (nextTab === "dataset") {
+    ensureInitialDatasetLoaded();
   }
 
   scheduleChartRender(nextTab);
@@ -1842,6 +2041,20 @@ async function loadAndRenderMatch(matchIndex, { alignMatchSelector = true, autop
   }
 }
 
+function ensureInitialDatasetLoaded() {
+  if (state.data) {
+    return Promise.resolve(state.data);
+  }
+
+  if (!initialDatasetLoadPromise) {
+    initialDatasetLoadPromise = loadAndRenderMatch(state.activeMatch, { alignMatchSelector: true }).finally(() => {
+      initialDatasetLoadPromise = null;
+    });
+  }
+
+  return initialDatasetLoadPromise;
+}
+
 function moveSelection(direction) {
   const visible = getVisibleSegments();
   const currentIndex = visible.findIndex((segment) => segment.id === state.activeSegmentId);
@@ -1897,6 +2110,15 @@ tagFilterEl.addEventListener("change", (event) => {
   render();
 });
 
+artifactListEl?.addEventListener("click", async (event) => {
+  const button = event.target.closest("[data-artifact-id]");
+  if (!button) {
+    return;
+  }
+
+  await selectArtifact(button.dataset.artifactId);
+});
+
 for (const button of tabButtons) {
   button.addEventListener("click", () => setActiveTab(button.dataset.tabTrigger));
 }
@@ -1931,7 +2153,6 @@ async function init() {
     renderTask2ResultsTable();
     renderMatchSelector(true);
     setDatasetLoading(`Loading ${formatMatchId(state.activeMatch)} from Hugging Face…`);
-    await loadAndRenderMatch(state.activeMatch, { alignMatchSelector: true });
 
     const initialTab = VALID_TABS.has(location.hash.slice(1)) ? location.hash.slice(1) : "overview";
     setActiveTab(initialTab, false);

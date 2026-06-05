@@ -6,6 +6,7 @@
     <title>CASTER: A Multimodal Dataset and Benchmark for Observation-Grounded StarCraft Commentary Generation</title>
     <meta name="description" content="CASTER: Commentary Alignment and State Tracking for Esports Research, with overview, dataset browser, and benchmark results.">
     <link rel="icon" href="data:,">
+    <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/github-markdown-css@5.8.1/github-markdown-light.min.css">
     <link rel="stylesheet" href="./styles.css">
   </head>
   <body>
@@ -88,6 +89,23 @@
               </svg>
             </span>
             <span>Benchmark</span>
+          </button>
+          <button
+            id="tab-trigger-artifacts"
+            class="tab-button"
+            type="button"
+            role="tab"
+            aria-selected="false"
+            aria-controls="panel-artifacts"
+            data-tab-trigger="artifacts"
+          >
+            <span class="tab-icon" aria-hidden="true">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="square" stroke-linejoin="miter">
+                <path d="M4 6h6l2 2h8v12H4z"></path>
+                <path d="M4 10h16"></path>
+              </svg>
+            </span>
+            <span>Artifacts</span>
           </button>
         </nav>
       </header>
@@ -661,10 +679,39 @@
             </div>
           </section>
         </section>
+
+        <section
+          id="panel-artifacts"
+          class="tab-panel"
+          role="tabpanel"
+          aria-labelledby="tab-trigger-artifacts"
+          data-tab-panel="artifacts"
+          hidden
+        >
+          <section class="artifact-browser" aria-label="Artifact explorer">
+            <aside class="panel artifact-sidebar">
+              <div class="artifact-sidebar-head">
+                <h3>Files</h3>
+                <span id="artifact-count">0</span>
+              </div>
+              <div class="artifact-list" id="artifact-list">
+                <div class="empty-state">Loading artifacts.</div>
+              </div>
+            </aside>
+
+            <article class="panel artifact-viewer" aria-label="Markdown viewer">
+              <div class="artifact-markdown-body markdown-body" id="artifact-body">
+                <div class="empty-state">Loading artifacts.</div>
+              </div>
+            </article>
+          </section>
+        </section>
       </main>
     </div>
 
     <script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.9/dist/chart.umd.min.js"></script>
+    <script src="https://cdn.jsdelivr.net/npm/marked@15.0.12/marked.min.js"></script>
+    <script src="https://cdn.jsdelivr.net/npm/dompurify@3.2.6/dist/purify.min.js"></script>
     <script type="module" src="./app.js"></script>
   </body>
 </html>
