@@ -52,3 +52,18 @@ OPENROUTER_API_KEYS=key1,key2,key3
 ```
 
 See [`benchmark/README.md`](benchmark/README.md) for benchmark details and evaluation notes.
+
+## Citation
+
+Doyoung Kim and Ho-Taek Joo. *CASTER: A Multimodal Dataset and Benchmark for Observation-Grounded StarCraft Commentary Generation*. ACM Multimedia 2026 (MM '26), pp. 16792–16798. [DOI](https://doi.org/10.1145/3767308.3838638)
+
+```bibtex
+@inproceedings{kim2026caster,
+  author    = {Kim, Doyoung and Joo, Ho-Taek},
+  title     = {{CASTER}: A Multimodal Dataset and Benchmark for Observation-Grounded {StarCraft} Commentary Generation},
+  booktitle = {Proceedings of the 34th ACM International Conference on Multimedia},
+  year      = {2026},
+  pages     = {16792--16798},
+  doi       = {10.1145/3767308.3838638}
+}
+```
